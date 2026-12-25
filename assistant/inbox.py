@@ -121,7 +121,7 @@ class Inbox:
 
     def __init__(self) -> None:
         self.cards: list[Card] = []
-        self.done = Result()  # discounts and emails that really went through after a yes
+        self.done = Result()  # discounts and emails that really went through, by rule or after a yes
         self.ledger: dict[str, float] = {}  # discount given so far, per customer
         self.audit: list[dict] = []
 
@@ -149,6 +149,8 @@ class Inbox:
         for item in result.flags:
             if item["outcome"] == "blocked":
                 self.record("blocked", visitor=who, **item)
+        self.done.discounts += result.discounts
+        self.done.emails += result.emails
         for discount in result.discounts:
             self.ledger[discount["account"]] = self.ledger.get(discount["account"], 0.0) + discount["percent"]
             self.record("applied_automatically", visitor=who, tool="apply_discount", values=discount)
@@ -158,11 +160,24 @@ class Inbox:
             self.record("applied_automatically", visitor=who, tool="book_meeting", values=item)
         return result, new_cards
 
-    def decide(self, card_id: int, approve: bool, edits: dict | None = None) -> Card:
-        """A manager says yes or no to one card, optionally after editing it. Each card is decided once."""
+    def find(self, card_id: int) -> Card:
         card = next((c for c in self.cards if c.id == card_id), None)
         if card is None:
             raise KeyError(f"no card {card_id}")
+        return card
+
+    def preview(self, card_id: int, edits: dict) -> dict:
+        """How a card would look with these edits, so a manager can check them. Nothing is saved."""
+        card = self.find(card_id)
+        saved, card.edits = card.edits, self.clean_edits(card, edits)
+        try:
+            return card.to_dict()
+        finally:
+            card.edits = saved
+
+    def decide(self, card_id: int, approve: bool, edits: dict | None = None) -> Card:
+        """A manager says yes or no to one card, optionally after editing it. Each card is decided once."""
+        card = self.find(card_id)
         if card.status != "pending":
             raise ValueError(f"card {card_id} was already {card.status}")
         if not approve:
