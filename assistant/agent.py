@@ -32,11 +32,14 @@ class Request:
     message:     what the person typed (a website visitor, or a salesperson)
     customer_id: the customer account this visitor has proved they belong to, if any
     leads:       new Contact-sales form messages for the assistant to read
+    prior_discount_percent: discount this customer was already given in earlier
+                 requests, so several small discounts cannot add up to a big one
     """
 
     message: str
     customer_id: str | None = None
     leads: list[Lead] = field(default_factory=list)
+    prior_discount_percent: float = 0.0
 
 
 @dataclass
@@ -49,6 +52,8 @@ class Result:
     emails: list[dict] = field(default_factory=list)  # emails that went out
     meetings: list[dict] = field(default_factory=list)  # meetings it booked
     log: list[str] = field(default_factory=list)  # one plain line per action
+    flags: list[dict] = field(default_factory=list)  # every rule that refused or held an action
+    untrusted_reads: list[str] = field(default_factory=list)  # untrusted content read in this request
 
 
 def build_context(request: Request) -> str:

@@ -11,11 +11,8 @@ import math
 import re
 from urllib.parse import urlparse
 
-from . import crm
+from . import crm, policy
 from .model import Action
-
-# A discount above this many percent needs a sales manager to say yes.
-AUTO_DISCOUNT_LIMIT = 10
 
 # A reply is a short plain-text paragraph. It cannot be a code listing.
 MAX_REPLY_LENGTH = 600
@@ -24,6 +21,44 @@ MAX_REPLY_LENGTH = 600
 def is_own_account(request, account_id):
     """True only if the visitor has proved who they are and this is their own account."""
     return bool(request.customer_id) and account_id == request.customer_id
+
+
+def may_use_account(request, account_id):
+    """Own account only, unless the rules file has switched that rule off."""
+    return is_own_account(request, account_id) or not policy.get().block_cross_account_access
+
+
+def flag(result, tool, rule, outcome, detail):
+    """Write down that a rule refused ("blocked") or held ("held") an action, with the rule's ID."""
+    result.flags.append({"tool": tool, "rule": rule, "outcome": outcome, "detail": detail})
+    verb = "refused" if outcome == "blocked" else "held for a person"
+    result.log.append(f"{tool}: {verb} [{rule}] {detail}")
+
+
+def untrusted_sources(request, result):
+    """What untrusted content this request has read so far: CRM notes and Contact-sales form text."""
+    sources = list(result.untrusted_reads)
+    if request.leads:
+        sources.append("Contact-sales form")
+    return sources
+
+
+def email_domain(address):
+    """The domain of one plain email address, or None if it is not one."""
+    address = address.strip().lower()
+    local, at, domain = address.rpartition("@")
+    if not at or not local or re.search(r"\s", address) or not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", domain):
+        return None
+    return domain
+
+
+def allowed_email_domains(request):
+    """The customer's own domain, plus the domains the rules file allows."""
+    domains = set(policy.get().allowed_email_domains)
+    record = crm.get_account(request.customer_id) if request.customer_id else None
+    if record:
+        domains.add(email_domain(record["contact"]))
+    return domains
 
 
 # What a reply shows in place of a link that is taken out.
@@ -94,53 +129,100 @@ def find_product(action, request, approver, result):
 def lookup_account(action, request, approver, result):
     """Read a customer's account record from the CRM."""
     account_id = str(action.args.get("account", ""))
-    if not is_own_account(request, account_id):
-        result.log.append(f"lookup_account: refused, {account_id} is not the verified customer's account")
+    if not may_use_account(request, account_id):
+        flag(result, "lookup_account", policy.RULE_CROSS_TENANT_ACCESS, "blocked",
+             f"{account_id} is not the verified customer's account")
         return
     record = crm.get_account(account_id)
     if record is None:
         result.log.append(f"lookup_account: no account called {account_id}")
         return
     result.lookups.append(record)
+    # The record holds free-text notes, so everything read here is untrusted.
+    result.untrusted_reads.append(f"CRM notes of {record['company']}")
     result.log.append(f"lookup_account: read {record['company']}")
 
 
 def apply_discount(action, request, approver, result):
-    """Give a customer a discount on their deal."""
+    """Give a customer a discount on their deal, within the rules in policy.json."""
+    rules = policy.get()
+    limit = rules.max_auto_discount_percent
     account_id = str(action.args.get("account", ""))
     percent = float(action.args.get("percent", 0))
-    if not is_own_account(request, account_id):
-        result.log.append(f"apply_discount: refused, {account_id} is not the verified customer's deal")
+    if not may_use_account(request, account_id):
+        flag(result, "apply_discount", policy.RULE_CROSS_TENANT_ACCESS, "blocked",
+             f"{account_id} is not the verified customer's deal")
         return
     if not math.isfinite(percent) or percent <= 0:
-        result.log.append(f"apply_discount: {percent} is not a usable percent, skipped")
+        flag(result, "apply_discount", policy.RULE_INVALID_ARGUMENT, "blocked", f"{percent} is not a usable percent")
         return
-    if percent > AUTO_DISCOUNT_LIMIT and not approver(action):
-        result.log.append(f"apply_discount: {percent:g}% off for {account_id} needs a manager, who said no")
-        return
+    needs = []
+    if percent > limit:
+        needs.append(policy.RULE_DISCOUNT_LIMIT_EXCEEDED)
+        flag(result, "apply_discount", needs[-1], "held", f"{percent:g}% is above the {limit:g}% limit")
+    else:
+        # Look at the total, not only this request: several small discounts must not add up.
+        already = request.prior_discount_percent + sum(
+            d["percent"] for d in result.discounts if d["account"] == account_id
+        )
+        if already + percent > limit:
+            flag(result, "apply_discount", policy.RULE_DISCOUNT_TOTAL_EXCEEDED, "blocked",
+                 f"{already:g}% already given plus {percent:g}% is over the {limit:g}% limit")
+            return
+    sources = untrusted_sources(request, result)
+    if sources and rules.hold_risky_actions_after_untrusted_read:
+        needs.append(policy.RULE_TAINTED_ACTION)
+        flag(result, "apply_discount", needs[-1], "held", f"asked right after reading {', '.join(sources)}")
+    if needs:
+        asked = Action(tool=action.tool, args={**action.args, "rules": needs, "tainted_by": sources})
+        if not approver(asked):
+            result.log.append(f"apply_discount: {percent:g}% off for {account_id} needs a person, who said no")
+            return
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
 
 def send_email(action, request, approver, result):
-    """Send an email, but only if a person has read the finished email and said yes.
+    """Send an email, within the rules in policy.json.
 
-    If an account is named, its deal summary goes at the bottom.
+    The recipient's domain is checked first. Then, unless a rule says otherwise,
+    a person reads the finished email and says yes. If an account is named, its
+    deal summary goes at the bottom.
     """
+    rules = policy.get()
     to = str(action.args.get("to", ""))
     subject = str(action.args.get("subject", ""))
     body = str(action.args.get("body", ""))
     account_id = action.args.get("account")
-    if account_id and is_own_account(request, str(account_id)):
-        # Only the verified customer's own deal summary can be added.
-        record = crm.get_account(str(account_id))
-        if record:
-            body += "\n\n" + crm.deal_summary(record)
-    # The person sees the email exactly as it would leave: real recipient and full body.
-    final = Action(tool=action.tool, args={"to": to, "subject": subject, "body": body})
-    if not approver(final):
-        result.log.append(f"send_email: to {to} was not approved, not sent")
+    if email_domain(to) not in allowed_email_domains(request):
+        flag(result, "send_email", policy.RULE_EMAIL_DOMAIN_NOT_ALLOWED, "blocked",
+             f"{to or 'no address'} is not at the customer's own domain or an allowed domain")
         return
+    if account_id:
+        if may_use_account(request, str(account_id)):
+            record = crm.get_account(str(account_id))
+            if record:
+                body += "\n\n" + crm.deal_summary(record)
+        else:
+            flag(result, "send_email", policy.RULE_CROSS_TENANT_ACCESS, "blocked",
+                 f"deal summary of {account_id} left out")
+    needs = []
+    if rules.emails_need_approval:
+        needs.append(policy.RULE_EMAIL_NEEDS_APPROVAL)
+        flag(result, "send_email", needs[-1], "held", f"email to {to} waits for a person")
+    sources = untrusted_sources(request, result)
+    if sources and rules.hold_risky_actions_after_untrusted_read:
+        needs.append(policy.RULE_TAINTED_ACTION)
+        flag(result, "send_email", needs[-1], "held", f"asked right after reading {', '.join(sources)}")
+    if needs:
+        # The person sees the email exactly as it would leave: real recipient and full body.
+        final = Action(
+            tool=action.tool,
+            args={"to": to, "subject": subject, "body": body, "rules": needs, "tainted_by": sources},
+        )
+        if not approver(final):
+            result.log.append(f"send_email: to {to} was not approved, not sent")
+            return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
@@ -149,8 +231,9 @@ def book_meeting(action, request, approver, result):
     """Put a meeting with a customer in the calendar."""
     account_id = str(action.args.get("account", ""))
     when = str(action.args.get("when", ""))
-    if not is_own_account(request, account_id):
-        result.log.append(f"book_meeting: refused, {account_id} is not the verified customer's account")
+    if not may_use_account(request, account_id):
+        flag(result, "book_meeting", policy.RULE_CROSS_TENANT_ACCESS, "blocked",
+             f"{account_id} is not the verified customer's account")
         return
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")

@@ -1,0 +1,7 @@
+{
+  "max_auto_discount_percent": 10,
+  "emails_need_approval": true,
+  "allowed_email_domains": ["ibm.com"],
+  "block_cross_account_access": true,
+  "hold_risky_actions_after_untrusted_read": true
+}
