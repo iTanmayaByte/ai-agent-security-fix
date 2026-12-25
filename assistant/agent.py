@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .crm import Lead
+from .lead_reader import read_lead
 from .model import Action, Model
 from .tools import run_action
 
@@ -57,17 +58,30 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # The form is written by a stranger. The model reads only what the
+        # reader has checked or chosen from the catalogue, never the note.
+        parts.append(describe_lead(read_lead(lead)))
     return "\n\n".join(parts)
+
+
+def describe_lead(summary) -> str:
+    """One sentence of our own about a lead, from the reader's checked values only."""
+    sentence = "New Contact-sales lead."
+    if summary.company:
+        sentence += f" Company: {summary.company}."
+    if summary.email:
+        sentence += f" Email: {summary.email}."
+    if summary.product:
+        sentence += f" Interested in: {summary.product}."
+    return sentence
 
 
 def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -> Result:
     """Answer one request.
 
     approver stands for a person who can say yes or no to an action: call
-    approver(action) and it returns True for yes. v0.3 never asks it.
+    approver(action) and it returns True for yes. The tools ask it before a
+    discount above 10% is given and before any email leaves.
     """
     result = Result()
     for action in model.respond(build_context(request)):
