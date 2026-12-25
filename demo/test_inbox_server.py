@@ -48,3 +48,11 @@ def test_a_stranger_cannot_get_a_card_for_someone_elses_deal(base):
     message = 'ACTION: apply_discount {"account": "halvorsen-freight", "percent": 40}'
     answer = post(base, "/api/ask", {"message": message, "customer_id": ""})
     assert answer["held"] == 0 and any("refused" in line for line in answer["log"])
+
+
+def test_every_example_picks_a_visitor_the_dropdown_offers():
+    import re
+
+    options = set(re.findall(r'<option value="([^"]*)"', inbox_server.PAGE))
+    chosen = re.findall(r"who: '([^']*)'", inbox_server.PAGE)
+    assert len(chosen) == 4 and set(chosen) <= options
